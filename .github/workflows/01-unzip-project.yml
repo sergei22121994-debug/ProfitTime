@@ -1,0 +1,262 @@
+# Импорт исходников ProfitTime из ZIP в корень репозитория.
+# Запуск строго вручную (workflow_dispatch). Права минимальные: contents: write.
+# Многоступенчатая защита архива:
+#  - запрет path traversal и компонентов "." и "..";
+#  - запрет пустых компонентов пути и повторных разделителей ("a//b");
+#  - дедупликация записей после нормализации пути;
+#  - явный конфликт: файл и каталог с одинаковым путём;
+#  - запрет вложения файла в файл и каталога в файл независимо от порядка записей;
+#  - запрет абсолютных, UNC и windows-путей (двоеточия, "C:...", обратные слэши);
+#  - запрет символических ссылок и специальных файлов;
+#  - лимиты: число записей, суммарный и пофайловый размер, коэффициент сжатия (zip-бомба);
+#  - проверка каждого пути (включая realpath) непосредственно перед записью,
+#    выход за пределы рабочей директории невозможен;
+#  - .git не затрагивается; в .github разрешены только каталоги ".github/" и
+#    ".github/workflows/" и файл ".github/workflows/android-build.yml";
+#  - сам bootstrap-workflow архивом не перезаписывается и не удаляется;
+#  - перед удалением проверяется, что ZIP_PATH существует и это единственный архив.
+
+name: "01 — Импорт проекта из ZIP"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: profittime-bootstrap
+  cancel-in-progress: false
+
+env:
+  MAX_ENTRIES: "500"           # максимум записей в архиве
+  MAX_TOTAL_BYTES: "26214400"  # 25 МиБ суммарно после распаковки
+  MAX_FILE_BYTES: "10485760"   # 10 МиБ на файл
+  MAX_COMPRESSION_RATIO: "100" # защита от zip-бомбы
+
+jobs:
+  unpack:
+    name: Безопасная распаковка
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout репозитория
+        uses: actions/checkout@v4
+
+      - name: Найти ZIP-архив проекта
+        id: zip
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(profittime-project-*.zip)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::Архив profittime-project-*.zip не найден в корне репозитория. Загрузите его через Add file -> Upload files."
+            exit 1
+          fi
+          if [ "${#files[@]}" -gt 1 ]; then
+            echo "::error::Найдено несколько архивов: ${files[*]}. Оставьте только один."
+            exit 1
+          fi
+          echo "zip=${files[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Безопасная проверка и распаковка архива
+        env:
+          ZIP_PATH: ${{ steps.zip.outputs.zip }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, shutil, stat, sys, zipfile
+
+          path = os.environ["ZIP_PATH"]
+          max_entries = int(os.environ["MAX_ENTRIES"])
+          max_total = int(os.environ["MAX_TOTAL_BYTES"])
+          max_file = int(os.environ["MAX_FILE_BYTES"])
+          max_ratio = int(os.environ["MAX_COMPRESSION_RATIO"])
+          allowed_github_dirs = {".github", ".github/workflows"}
+          allowed_github_files = {".github/workflows/android-build.yml"}
+          bootstrap_workflow = ".github/workflows/01-unzip-project.yml"
+
+          if not os.path.isfile(path):
+              sys.exit("Архив не найден")
+
+          BASE = os.path.abspath("_incoming")
+          shutil.rmtree(BASE, ignore_errors=True)
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          def safe_dest(name):
+              # Проверка каждого пути непосредственно перед записью:
+              # разрешены только пути внутри рабочей директории _incoming.
+              dest = os.path.abspath(os.path.join(BASE, name))
+              if os.path.commonpath([BASE, dest]) != BASE:
+                  fail(f"Выход за пределы рабочей директории: {name!r}")
+              return dest
+
+          with zipfile.ZipFile(path) as zf:
+              infos = zf.infolist()
+              if len(infos) > max_entries:
+                  fail(f"Слишком много записей в архиве: {len(infos)} > {max_entries}")
+
+              seen = set()
+              file_paths, dir_paths = set(), set()
+              total = 0
+
+              # --- Проверка каждой записи ДО распаковки ---
+              for info in infos:
+                  name = info.filename
+
+                  if "\\" in name:
+                      fail(f"Обратный слэш в имени записи (Windows-путь): {name!r}")
+
+                  is_dir = name.endswith("/")
+                  # Нормализация: у каталогов снимается хвостовой "/".
+                  normalized = name[:-1] if is_dir else name
+
+                  if not normalized:
+                      fail("Пустое имя записи в архиве")
+
+                  # Дедупликация ПОСЛЕ нормализации: разные записи не должны
+                  # указывать на один и тот же путь.
+                  key = (normalized, is_dir)
+                  if key in seen:
+                      fail(f"Дублирующееся имя записи: {name!r}")
+                  seen.add(key)
+
+                  (dir_paths if is_dir else file_paths).add(normalized)
+
+                  if normalized.startswith("/"):
+                      fail(f"Абсолютный путь в архиве: {name!r}")
+                  if normalized.startswith("//"):
+                      fail(f"UNC-путь в архиве: {name!r}")
+                  if normalized == ".git" or normalized.startswith(".git/"):
+                      fail(f"Запрещённый путь в архиве: {name!r}")
+                  if normalized == bootstrap_workflow:
+                      fail("Архив не должен содержать или перезаписывать сам bootstrap-workflow (01-unzip-project.yml)")
+                  if normalized == ".github" or normalized.startswith(".github/"):
+                      if is_dir:
+                          if normalized not in allowed_github_dirs:
+                              fail(f"Запрещён каталог внутри .github: {name!r}")
+                      else:
+                          if normalized not in allowed_github_files:
+                              fail(f"Архив не может подменять произвольные файлы в .github: {name!r}")
+
+                  parts = normalized.split("/")
+                  # Пустые компоненты внутри пути (повторные разделители) запрещены.
+                  # Хвостовой "/" уже снят, поэтому пустой компонент недопустим всегда.
+                  if any(part == "" for part in parts):
+                      fail(f"Пустой компонент пути (повторный разделитель): {name!r}")
+                  if any(part in (".", "..") for part in parts):
+                      fail(f"Недопустимый компонент пути (\".\" или \"..\"): {name!r}")
+                  if any(":" in part for part in parts):
+                      fail(f"Подозрительный путь (windows-диск или двоеточие): {name!r}")
+
+                  # Ссылки и специальные файлы запрещены.
+                  # Тип определяем по битам типа; если их нет (архиватор записал
+                  # только права, например 0o600) — запись считается обычным файлом.
+                  mode = info.external_attr >> 16
+                  ftype = mode & 0o170000 if mode else 0
+                  if ftype == 0o120000:
+                      fail(f"Символическая ссылка в архиве: {name!r}")
+                  if ftype not in (0, 0o040000, 0o100000):
+                      fail(f"Специальный файл в архиве: {name!r} (mode={mode:o})")
+
+                  if not is_dir:
+                      ratio = info.file_size / max(info.compress_size, 1)
+                      if ratio > max_ratio:
+                          fail(f"Подозрительный коэффициент сжатия (возможна zip-бомба): {name!r}")
+                      if info.file_size > max_file:
+                          fail(f"Файл слишком большой: {name!r} ({info.file_size} байт)")
+                      total += info.file_size
+                      if total > max_total:
+                          fail("Суммарный размер распакованных файлов превышает лимит")
+
+              # --- Пересечение файл/каталог: файл "folder" и каталог "folder/" ---
+              # нормализуются в один путь и являются конфликтом.
+              overlap = file_paths & dir_paths
+              if overlap:
+                  fail(f"Конфликт файл/каталог по имени: {', '.join(sorted(overlap))!r}")
+
+              # --- Вложенные конфликты (порядок записей в ZIP не важен:
+              # обход выполняется по собранным множествам после основной проверки) ---
+              for f in file_paths:
+                  prefix = f
+                  while "/" in prefix:
+                      prefix = prefix.rsplit("/", 1)[0]
+                      if prefix in file_paths:
+                          fail(f"Файл {f!r} вложен в файл {prefix!r}")
+                      if prefix in dir_paths:
+                          break  # файл лежит в каталоге — это нормально
+              for d in dir_paths:
+                  prefix = d
+                  while "/" in prefix:
+                      prefix = prefix.rsplit("/", 1)[0]
+                      if prefix in file_paths:
+                          fail(f"Каталог {d!r} вложен в файл {prefix!r}")
+
+              # --- Распаковка: проверка каждого пути непосредственно перед записью ---
+              for info in infos:
+                  name = info.filename
+                  is_dir = name.endswith("/")
+                  normalized = name[:-1] if is_dir else name
+                  dest = safe_dest(normalized)
+                  if os.path.islink(dest):
+                      fail(f"Ссылка на пути записи: {name!r}")
+                  parent = os.path.dirname(dest)
+                  real_parent = os.path.realpath(parent)
+                  if os.path.commonpath([BASE, real_parent]) != BASE:
+                      fail(f"Выход за пределы рабочей директории (realpath): {name!r}")
+                  if is_dir:
+                      os.makedirs(dest, exist_ok=True)
+                  else:
+                      os.makedirs(parent, exist_ok=True)
+                      with zf.open(info) as src, open(dest, "wb") as out:
+                          shutil.copyfileobj(src, out)
+
+              print(f"Безопасно распаковано записей: {len(infos)}, суммарно {total} байт. Нарушений нет.")
+          PY
+
+      - name: Перенос файлов проекта (без .git, .github переносится точечно)
+        run: |
+          set -euo pipefail
+          rsync -a --exclude='.git' --exclude='.github' _incoming/ ./
+          if [ -f _incoming/.github/workflows/android-build.yml ]; then
+            mkdir -p .github/workflows
+            cp _incoming/.github/workflows/android-build.yml .github/workflows/android-build.yml
+          else
+            echo "::error::В архиве отсутствует .github/workflows/android-build.yml"
+            exit 1
+          fi
+          rm -rf _incoming
+
+      - name: Коммит и пуш
+        env:
+          ZIP_PATH: ${{ steps.zip.outputs.zip }}
+        run: |
+          set -euo pipefail
+          # Перед удалением: ZIP_PATH должен существовать и быть единственным архивом
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::Архив $ZIP_PATH не найден (ожидался единственный profittime-project-*.zip в корне репозитория)."
+            exit 1
+          fi
+          found=$(ls -1 profittime-project-*.zip 2>/dev/null | wc -l)
+          if [ "$found" -ne 1 ]; then
+            echo "::error::Ожидался ровно один архив profittime-project-*.zip, найдено: $found."
+            exit 1
+          fi
+          if [ "$(basename "$ZIP_PATH")" != "$(ls -1 profittime-project-*.zip 2>/dev/null)" ]; then
+            echo "::error::ZIP_PATH ($ZIP_PATH) не совпадает с найденным архивом."
+            exit 1
+          fi
+          git config user.name "ProfitTime Bootstrap"
+          git config user.email "actions@users.noreply.github.com"
+          git rm --cached --ignore-unmatch "$ZIP_PATH" >/dev/null
+          rm -f "$ZIP_PATH"
+          git add -A
+          git commit -m "Импорт исходников ProfitTime v0.1.0 (hardened bootstrap)"
+          git push origin HEAD:main
+
+      - name: Что дальше
+        run: |
+          echo "Проект импортирован, workflow 02 установлен."
+          echo "Запустите вручную workflow '02 — Сборка APK и тесты' (коммит через GITHUB_TOKEN событие push не запускает)."
